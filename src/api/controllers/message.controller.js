@@ -1,7 +1,18 @@
 exports.Text = async (req, res) => {
+    // Optional reply-to fields: quoted_id, quoted_text, quoted_from_me,
+    // quoted_participant. Without quoted_id this is a plain message as before.
+    const quote = req.body.quoted_id
+        ? {
+              id: String(req.body.quoted_id),
+              text: req.body.quoted_text,
+              fromMe: req.body.quoted_from_me,
+              participant: req.body.quoted_participant,
+          }
+        : null
     const data = await WhatsAppInstances[req.query.key].sendTextMessage(
         req.body.id,
-        req.body.message
+        req.body.message,
+        quote
     )
     return res.status(201).json({ error: false, data: data })
 }

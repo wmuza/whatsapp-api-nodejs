@@ -572,13 +572,40 @@ class WhatsAppInstance {
         throw new Error('no account exists')
     }
 
-    async sendTextMessage(to, message) {
-        await this.verifyId(this.getWhatsAppId(to))
+    async sendTextMessage(to, message, quote) {
+        const jid = this.getWhatsAppId(to)
+        await this.verifyId(jid)
+        const quoted = this.buildQuoted(jid, quote)
         const data = await this.instance.sock?.sendMessage(
-            this.getWhatsAppId(to),
-            { text: message }
+            jid,
+            { text: message },
+            quoted ? { quoted } : undefined
         )
         return data
+    }
+
+    // Optional reply-to: quote = { id, text, fromMe, participant }.
+    // Uses the real message when it is still in memory, otherwise builds a
+    // minimal one (key + text) which is all WhatsApp needs to show the quote.
+    // Returns null when no usable id is given, so callers fall back to a
+    // plain message instead of failing.
+    buildQuoted(jid, quote) {
+        if (!quote || typeof quote.id !== 'string') return null
+        const id = quote.id.trim()
+        if (!/^[A-Za-z0-9_-]{6,80}$/.test(id)) return null
+        const known = (this.instance.messages || []).find(
+            (m) => m?.key?.id === id && m?.message
+        )
+        if (known) return known
+        const fromMe = quote.fromMe === true || quote.fromMe === 'true'
+        const key = { remoteJid: jid, id, fromMe }
+        if (typeof quote.participant === 'string' && quote.participant)
+            key.participant = quote.participant
+        const text =
+            typeof quote.text === 'string' && quote.text.trim()
+                ? quote.text.slice(0, 500)
+                : '…'
+        return { key, message: { conversation: text } }
     }
 
     async sendMediaFile(to, file, type, caption = '', filename) {
