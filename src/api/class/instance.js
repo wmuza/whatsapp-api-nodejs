@@ -103,9 +103,11 @@ class WhatsAppInstance {
                     await new Promise((resolve) => setTimeout(resolve, delay))
                     continue
                 }
-                this.health.failed++
-                this.health.last_failed_at = new Date().toISOString()
-                this.health.last_failed_reason = String(reason)
+                if (type === 'message') {
+                    this.health.failed++
+                    this.health.last_failed_at = new Date().toISOString()
+                    this.health.last_failed_reason = String(reason)
+                }
                 logger.error(
                     `[${this.key}] Webhook ${type} given up after ${
                         attempt + 1
