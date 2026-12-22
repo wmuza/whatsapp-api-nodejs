@@ -114,8 +114,12 @@ describe('messages reach the webhook', () => {
         await receive('notify', message('D1', { message: null, stub }))
         assert.strictEqual(posts.length, 0)
         assert.strictEqual(inst.health.unreadable, 1)
+        const waiting = async () =>
+            (await inst.getInstanceDetail('test')).health.unreadable_waiting
+        assert.strictEqual((await waiting()).length, 1)
         await receive('notify', message('D1'))
         assert.strictEqual(posts.length, 1)
+        assert.strictEqual((await waiting()).length, 0)
     })
 })
 

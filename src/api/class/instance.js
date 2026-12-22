@@ -21,6 +21,7 @@ const useMongooseAuthState = require('../helper/mongooseAuthState')
 const {
     RETRY_DELAYS_MS,
     SeenIds,
+    UnreadableMessages,
     isUnreadable,
     newHealth,
     selectMessages,
@@ -55,6 +56,7 @@ class WhatsAppInstance {
 
     health = newHealth()
     seenIds = new SeenIds()
+    unreadable = new UnreadableMessages()
     retryDelays = RETRY_DELAYS_MS
 
     constructor(key, allowWebhook, webhook) {
@@ -396,6 +398,7 @@ class WhatsAppInstance {
                 this.health.last_message_at = new Date().toISOString()
                 if (isUnreadable(msg)) {
                     // Baileys asks for it again; if that works it comes back here
+                    this.unreadable.add(msg.key)
                     this.health.unreadable++
                     this.health.last_unreadable_at = new Date().toISOString()
                     logger.warn(
@@ -405,6 +408,7 @@ class WhatsAppInstance {
                     )
                 }
                 if (!msg.message) return
+                this.unreadable.arrived(msg.key)
 
                 const messageType = Object.keys(msg.message)[0]
                 if (
@@ -611,7 +615,10 @@ class WhatsAppInstance {
             instance_key: key,
             phone_connected: this.instance?.online,
             webhookUrl: this.instance.customWebhook,
-            health: this.health,
+            health: {
+                ...this.health,
+                unreadable_waiting: this.unreadable.times(),
+            },
             user: this.instance?.online ? this.instance.sock?.user : {},
         }
     }

@@ -70,6 +70,28 @@ class SeenIds {
     }
 }
 
+// Messages in a personal chat that could not be decrypted and have not come back
+// yet. Baileys asks the sender's phone for them again, usually within seconds.
+class UnreadableMessages {
+    waiting = new Map()
+
+    add(key) {
+        if (!key?.id || !/@(s\.whatsapp\.net|lid)$/.test(key.remoteJid || ''))
+            return
+        this.waiting.set(key.id, new Date().toISOString())
+        if (this.waiting.size > REMEMBERED_IDS)
+            this.waiting.delete(this.waiting.keys().next().value)
+    }
+
+    arrived(key) {
+        this.waiting.delete(key?.id)
+    }
+
+    times() {
+        return [...this.waiting.values()].slice(-20)
+    }
+}
+
 // Counts and times only: no numbers, names or message text.
 function newHealth() {
     return {
@@ -95,6 +117,7 @@ module.exports = {
     LATE_MESSAGE_MAX_AGE_SECONDS,
     RETRY_DELAYS_MS,
     SeenIds,
+    UnreadableMessages,
     isUnreadable,
     newHealth,
     selectMessages,
