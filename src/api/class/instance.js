@@ -18,6 +18,15 @@ const downloadMessage = require('../helper/downloadMsg')
 const uploadToGcs = require('../helper/uploadToGcs')
 const logger = require('pino')()
 const useMongooseAuthState = require('../helper/mongooseAuthState')
+const {
+    RETRY_DELAYS_MS,
+    SeenIds,
+    UnreadableMessages,
+    isUnreadable,
+    newHealth,
+    selectMessages,
+    shouldRetry,
+} = require('../helper/webhookDelivery')
 
 class WhatsAppInstance {
     socketConfig = {
@@ -45,6 +54,11 @@ class WhatsAppInstance {
         baseURL: config.webhookUrl,
     })
 
+    health = newHealth()
+    seenIds = new SeenIds()
+    unreadable = new UnreadableMessages()
+    retryDelays = RETRY_DELAYS_MS
+
     constructor(key, allowWebhook, webhook) {
         this.key = key ? key : uuidv4()
         this.instance.customWebhook = this.webhook ? this.webhook : webhook
@@ -62,13 +76,46 @@ class WhatsAppInstance {
 
     async SendWebhook(type, body, key) {
         if (!this.allowWebhook) return
-        this.axiosInstance
-            .post('', {
-                type,
-                body,
-                instanceKey: key,
-            })
-            .catch(() => {})
+        // Not awaited: a slow webhook must not hold up WhatsApp events
+        this.deliverWebhook(type, body, key)
+    }
+
+    async deliverWebhook(type, body, key) {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                await this.axiosInstance.post('', {
+                    type,
+                    body,
+                    instanceKey: key,
+                })
+                this.health.delivered++
+                this.health.last_delivered_at = new Date().toISOString()
+                return true
+            } catch (error) {
+                const reason =
+                    error?.response?.status || error?.code || 'unknown'
+                const delay = this.retryDelays[attempt]
+                if (shouldRetry(error) && delay !== undefined) {
+                    this.health.retried++
+                    logger.warn(
+                        `[${this.key}] Webhook ${type} not delivered (${reason}), next try in ${delay} ms`
+                    )
+                    await new Promise((resolve) => setTimeout(resolve, delay))
+                    continue
+                }
+                if (type === 'message') {
+                    this.health.failed++
+                    this.health.last_failed_at = new Date().toISOString()
+                    this.health.last_failed_reason = String(reason)
+                }
+                logger.error(
+                    `[${this.key}] Webhook ${type} given up after ${
+                        attempt + 1
+                    } tries (${reason}), message id ${body?.key?.id || 'none'}`
+                )
+                return false
+            }
+        }
     }
 
     async init() {
@@ -130,6 +177,13 @@ class WhatsAppInstance {
             if (connection === 'connecting') return
 
             if (connection === 'close') {
+                const closeCode = lastDisconnect?.error?.output?.statusCode
+                this.health.last_close_at = new Date().toISOString()
+                this.health.last_close_code = closeCode ?? null
+                this.health.reconnects++
+                logger.warn(
+                    `[${this.key}] Connection closed (${closeCode ?? 'no code'})`
+                )
                 // reconnect if not logged out
                 if (
                     lastDisconnect?.error?.output?.statusCode !==
@@ -174,6 +228,7 @@ class WhatsAppInstance {
                         this.key
                     )
             } else if (connection === 'open') {
+                this.health.last_open_at = new Date().toISOString()
                 if (config.mongoose.enabled) {
                     let alreadyThere = await Chat.findOne({
                         key: this.key,
@@ -324,11 +379,12 @@ class WhatsAppInstance {
             //console.log(m)
             if (m.type === 'prepend')
                 this.instance.messages.unshift(...m.messages)
-            if (m.type !== 'notify') return
+            const messages = selectMessages(m.type, m.messages)
+            if (!messages.length) return
 
             // https://adiwajshing.github.io/Baileys/#reading-messages
             if (config.markMessagesRead) {
-                const unreadMessages = m.messages.map((msg) => {
+                const unreadMessages = messages.map((msg) => {
                     return {
                         remoteJid: msg.key.remoteJid,
                         id: msg.key.id,
@@ -338,10 +394,23 @@ class WhatsAppInstance {
                 await sock.readMessages(unreadMessages)
             }
 
-            this.instance.messages.unshift(...m.messages)
+            this.instance.messages.unshift(...messages)
 
-            m.messages.map(async (msg) => {
+            messages.map(async (msg) => {
+                this.health.last_message_at = new Date().toISOString()
+                if (isUnreadable(msg)) {
+                    // Baileys asks for it again; if that works it comes back here
+                    this.unreadable.add(msg.key)
+                    this.health.unreadable++
+                    this.health.last_unreadable_at = new Date().toISOString()
+                    logger.warn(
+                        `[${this.key}] Message ${msg.key?.id} could not be read (${
+                            msg.messageStubParameters?.[0] || 'no reason given'
+                        })`
+                    )
+                }
                 if (!msg.message) return
+                this.unreadable.arrived(msg.key)
 
                 const messageType = Object.keys(msg.message)[0]
                 if (
@@ -351,6 +420,14 @@ class WhatsAppInstance {
                     ].includes(messageType)
                 )
                     return
+
+                if (!this.seenIds.firstTime(msg.key)) return
+                if (m.type === 'append') {
+                    this.health.late++
+                    logger.info(
+                        `[${this.key}] Passing on message ${msg.key.id} that arrived during a reconnect`
+                    )
+                }
 
                 const webhookData = {
                     key: this.key,
@@ -540,6 +617,10 @@ class WhatsAppInstance {
             instance_key: key,
             phone_connected: this.instance?.online,
             webhookUrl: this.instance.customWebhook,
+            health: {
+                ...this.health,
+                unreadable_waiting: this.unreadable.times(),
+            },
             user: this.instance?.online ? this.instance.sock?.user : {},
         }
     }
