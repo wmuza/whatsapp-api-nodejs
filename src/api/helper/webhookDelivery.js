@@ -110,6 +110,8 @@ function newHealth() {
         failed: 0,
         last_failed_at: null,
         last_failed_reason: null,
+        // message types the webhook does not save (stickers, polls), with counts
+        not_saved: {},
     }
 }
 

@@ -17,6 +17,7 @@ const config = require('../../config/config')
 const downloadMessage = require('../helper/downloadMsg')
 const uploadToGcs = require('../helper/uploadToGcs')
 const logger = require('pino')()
+const { SAVED_TYPES, plainMessage } = require('../helper/messageContent')
 const useMongooseAuthState = require('../helper/mongooseAuthState')
 const {
     RETRY_DELAYS_MS,
@@ -412,14 +413,8 @@ class WhatsAppInstance {
                 if (!msg.message) return
                 this.unreadable.arrived(msg.key)
 
-                const messageType = Object.keys(msg.message)[0]
-                if (
-                    [
-                        'protocolMessage',
-                        'senderKeyDistributionMessage',
-                    ].includes(messageType)
-                )
-                    return
+                const { type: messageType, message } = plainMessage(msg.message)
+                if (!messageType || messageType === 'protocolMessage') return
 
                 if (!this.seenIds.firstTime(msg.key)) return
                 if (m.type === 'append') {
@@ -429,9 +424,18 @@ class WhatsAppInstance {
                     )
                 }
 
+                if (!SAVED_TYPES.includes(messageType)) {
+                    const seen = this.health.not_saved
+                    seen[messageType] = (seen[messageType] || 0) + 1
+                    logger.info(
+                        `[${this.key}] Message ${msg.key.id} is a ${messageType}, which the webhook does not save`
+                    )
+                }
+
                 const webhookData = {
                     key: this.key,
                     ...msg,
+                    message,
                 }
 
                 if (messageType === 'conversation') {
@@ -450,7 +454,7 @@ class WhatsAppInstance {
                 if (mediaTypes[messageType]) {
                     try {
                         const mediaBuffer = await downloadMessage(
-                            msg.message[messageType],
+                            message[messageType],
                             mediaTypes[messageType]
                         )
 
