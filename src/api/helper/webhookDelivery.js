@@ -100,6 +100,10 @@ function newHealth() {
         last_close_at: null,
         last_close_code: null,
         reconnects: 0,
+        // times we connected again because messages had stopped coming through
+        forced_reconnects: 0,
+        last_forced_at: null,
+        last_forced_reason: null,
         last_message_at: null,
         last_delivered_at: null,
         delivered: 0,
