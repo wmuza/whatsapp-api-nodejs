@@ -19,6 +19,7 @@ const uploadToGcs = require('../helper/uploadToGcs')
 const logger = require('pino')()
 const { SAVED_TYPES, plainMessage } = require('../helper/messageContent')
 const useMongooseAuthState = require('../helper/mongooseAuthState')
+const { CHECK_EVERY_MS, ConnectionWatch } = require('../helper/connectionWatch')
 const {
     RETRY_DELAYS_MS,
     SeenIds,
@@ -31,7 +32,9 @@ const {
 
 class WhatsAppInstance {
     socketConfig = {
-        defaultQueryTimeoutMs: null,
+        // Without a limit, one question that WhatsApp never answers stops all
+        // incoming messages until the line drops
+        defaultQueryTimeoutMs: 60000,
         printQRInTerminal: false,
         logger: pino({
             level: config.log.level,
@@ -58,6 +61,8 @@ class WhatsAppInstance {
     health = newHealth()
     seenIds = new SeenIds()
     unreadable = new UnreadableMessages()
+    watch = new ConnectionWatch()
+    watchTimer = null
     retryDelays = RETRY_DELAYS_MS
 
     constructor(key, allowWebhook, webhook) {
@@ -119,6 +124,37 @@ class WhatsAppInstance {
         }
     }
 
+    // Connects again when messages have stopped coming through
+    async checkConnection() {
+        const sock = this.instance.sock
+        const reason = this.watch.check()
+        if (!reason) return
+        this.health.forced_reconnects++
+        this.health.last_forced_at = new Date().toISOString()
+        this.health.last_forced_reason = reason
+        logger.warn(
+            `[${this.key}] Messages are not coming through (${reason}), connecting again`
+        )
+        // Closing it brings 'connection.update' with 'close', which reconnects
+        await sock.end(
+            Object.assign(new Error('Messages stopped coming through'), {
+                output: { statusCode: DisconnectReason.connectionLost },
+            })
+        )
+    }
+
+    startWatch() {
+        if (this.watchTimer) return
+        this.watchTimer = setInterval(() => {
+            this.checkConnection().catch((error) =>
+                logger.error(
+                    `[${this.key}] Could not connect again: ${error.message}`
+                )
+            )
+        }, CHECK_EVERY_MS)
+        this.watchTimer.unref()
+    }
+
     async init() {
         logger.info(`[${this.key}] Initializing WhatsApp instance...`)
 
@@ -175,9 +211,13 @@ class WhatsAppInstance {
         sock?.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update
 
+            if (update.receivedPendingNotifications)
+                this.watch.waitingMessagesDone(sock)
+
             if (connection === 'connecting') return
 
             if (connection === 'close') {
+                this.watch.closed()
                 const closeCode = lastDisconnect?.error?.output?.statusCode
                 this.health.last_close_at = new Date().toISOString()
                 this.health.last_close_code = closeCode ?? null
@@ -230,6 +270,8 @@ class WhatsAppInstance {
                     )
             } else if (connection === 'open') {
                 this.health.last_open_at = new Date().toISOString()
+                this.watch.opened(sock)
+                this.startWatch()
                 if (config.mongoose.enabled) {
                     let alreadyThere = await Chat.findOne({
                         key: this.key,
