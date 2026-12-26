@@ -30,6 +30,10 @@ const {
     shouldRetry,
 } = require('../helper/webhookDelivery')
 
+// When another copy of this app takes the line (during a deploy), taking it
+// back at once makes both copies kick each other out every few seconds
+const REPLACED_WAIT_MS = 15 * 1000
+
 class WhatsAppInstance {
     socketConfig = {
         // Without a limit, one question that WhatsApp never answers stops all
@@ -64,6 +68,9 @@ class WhatsAppInstance {
     watch = new ConnectionWatch()
     watchTimer = null
     retryDelays = RETRY_DELAYS_MS
+    replacedWaitMs = REPLACED_WAIT_MS
+    deliveries = new Set()
+    stopping = false
 
     constructor(key, allowWebhook, webhook) {
         this.key = key ? key : uuidv4()
@@ -83,7 +90,9 @@ class WhatsAppInstance {
     async SendWebhook(type, body, key) {
         if (!this.allowWebhook) return
         // Not awaited: a slow webhook must not hold up WhatsApp events
-        this.deliverWebhook(type, body, key)
+        const delivery = this.deliverWebhook(type, body, key)
+        this.deliveries.add(delivery)
+        delivery.finally(() => this.deliveries.delete(delivery))
     }
 
     async deliverWebhook(type, body, key) {
@@ -122,6 +131,37 @@ class WhatsAppInstance {
                 return false
             }
         }
+    }
+
+    // Messages wait inside Baileys while it catches up after connecting. WhatsApp
+    // already counts them as received, and Baileys throws them away when the
+    // line closes, so they are passed on first.
+    passOnWaiting(sock) {
+        try {
+            sock?.ev.flush?.()
+        } catch (error) {
+            logger.error(
+                `[${this.key}] Could not pass on waiting messages: ${error.message}`
+            )
+        }
+    }
+
+    // For a shutdown: lets go of the line, and finishes what was received
+    async stop(maxWaitMs = 10000) {
+        this.stopping = true
+        clearInterval(this.watchTimer)
+        const sock = this.instance.sock
+        try {
+            this.passOnWaiting(sock)
+            await sock?.end(undefined)
+        } catch (error) {
+            logger.error(`[${this.key}] Could not close: ${error.message}`)
+        }
+        const until = Date.now() + maxWaitMs
+        do {
+            await new Promise((resolve) => setTimeout(resolve, 100))
+        } while (this.deliveries.size && Date.now() < until)
+        return this.deliveries.size === 0
     }
 
     // Connects again when messages have stopped coming through
@@ -218,6 +258,7 @@ class WhatsAppInstance {
 
             if (connection === 'close') {
                 this.watch.closed()
+                this.passOnWaiting(sock)
                 const closeCode = lastDisconnect?.error?.output?.statusCode
                 this.health.last_close_at = new Date().toISOString()
                 this.health.last_close_code = closeCode ?? null
@@ -225,6 +266,13 @@ class WhatsAppInstance {
                 logger.warn(
                     `[${this.key}] Connection closed (${closeCode ?? 'no code'})`
                 )
+                if (this.stopping) return
+                if (closeCode === DisconnectReason.connectionReplaced) {
+                    await new Promise((resolve) =>
+                        setTimeout(resolve, this.replacedWaitMs)
+                    )
+                    if (this.stopping) return
+                }
                 // reconnect if not logged out
                 if (
                     lastDisconnect?.error?.output?.statusCode !==
@@ -434,7 +482,13 @@ class WhatsAppInstance {
                         participant: msg.key?.participant,
                     }
                 })
-                await sock.readMessages(unreadMessages)
+                try {
+                    await sock.readMessages(unreadMessages)
+                } catch (error) {
+                    logger.warn(
+                        `[${this.key}] Could not mark messages as read: ${error.message}`
+                    )
+                }
             }
 
             this.instance.messages.unshift(...messages)

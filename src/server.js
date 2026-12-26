@@ -48,11 +48,19 @@ const unexpectedErrorHandler = (error) => {
 process.on('uncaughtException', unexpectedErrorHandler)
 process.on('unhandledRejection', unexpectedErrorHandler)
 
-process.on('SIGTERM', () => {
+// A new version is up: let go of the WhatsApp line at once, after passing on
+// what was already received
+process.on('SIGTERM', async () => {
     logger.info('SIGTERM received')
     if (server) {
         server.close()
     }
+    await Promise.all(
+        Object.values(global.WhatsAppInstances || {}).map((instance) =>
+            instance.stop()
+        )
+    )
+    process.exit(0)
 })
 
 module.exports = server
