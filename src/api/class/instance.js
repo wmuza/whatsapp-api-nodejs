@@ -18,6 +18,13 @@ const downloadMessage = require('../helper/downloadMsg')
 const uploadToGcs = require('../helper/uploadToGcs')
 const logger = require('pino')()
 const { SAVED_TYPES, plainMessage } = require('../helper/messageContent')
+const {
+    MessageSecrets,
+    isEncryptedEdit,
+    keepSecretsFromPhone,
+    readEncryptedEdit,
+} = require('../helper/encryptedEdit')
+const { messageChange } = require('../helper/messageChange')
 const useMongooseAuthState = require('../helper/mongooseAuthState')
 const { CHECK_EVERY_MS, ConnectionWatch } = require('../helper/connectionWatch')
 const {
@@ -33,6 +40,8 @@ const {
 // When another copy of this app takes the line (during a deploy), taking it
 // back at once makes both copies kick each other out every few seconds
 const REPLACED_WAIT_MS = 15 * 1000
+
+keepSecretsFromPhone()
 
 class WhatsAppInstance {
     socketConfig = {
@@ -64,6 +73,7 @@ class WhatsAppInstance {
 
     health = newHealth()
     seenIds = new SeenIds()
+    secrets = new MessageSecrets()
     unreadable = new UnreadableMessages()
     watch = new ConnectionWatch()
     watchTimer = null
@@ -131,6 +141,54 @@ class WhatsAppInstance {
                 return false
             }
         }
+    }
+
+    // Goes to Wibi itself: the webhook receiver only knows new messages. Wibi answers
+    // 404 while the message is not saved yet, and a file takes a while to save.
+    async deliverChange(change) {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                await axios.post(
+                    config.messageChangeUrl,
+                    { ...change, instanceKey: this.key },
+                    {
+                        headers: { Authorization: `Bearer ${config.token}` },
+                        timeout: 30000,
+                    }
+                )
+                this.health.changes[change.kind]++
+                return true
+            } catch (error) {
+                const status = error?.response?.status
+                const delay = this.retryDelays[attempt]
+                // Saving the same change twice does no harm, so also after a 5xx
+                if ((!status || status === 404 || status >= 500) && delay) {
+                    await new Promise((resolve) => setTimeout(resolve, delay))
+                    continue
+                }
+                this.health.changes.failed++
+                this.health.changes.last_failed_reason = String(
+                    status || error?.code || 'unknown'
+                )
+                logger.error(
+                    `[${this.key}] Message ${
+                        change.messageId
+                    } was ${change.kind}, but Wibi could not save that (${
+                        this.health.changes.last_failed_reason
+                    })`
+                )
+                return false
+            }
+        }
+    }
+
+    SendChange(change) {
+        if (!this.allowWebhook || !config.token) return
+        if (!config.messageChangeUrl) return
+        // Not awaited, like SendWebhook
+        const delivery = this.deliverChange(change)
+        this.deliveries.add(delivery)
+        delivery.finally(() => this.deliveries.delete(delivery))
     }
 
     // Messages wait inside Baileys while it catches up after connecting. WhatsApp
@@ -470,6 +528,8 @@ class WhatsAppInstance {
             //console.log(m)
             if (m.type === 'prepend')
                 this.instance.messages.unshift(...m.messages)
+            // Also of what this API sent: a person can edit that on the phone
+            this.secrets.remember(m.messages)
             const messages = selectMessages(m.type, m.messages)
             if (!messages.length) return
 
@@ -508,6 +568,28 @@ class WhatsAppInstance {
                 }
                 if (!msg.message) return
                 this.unreadable.arrived(msg.key)
+
+                const encrypted = isEncryptedEdit(msg)
+                const change = messageChange(
+                    encrypted
+                        ? readEncryptedEdit(
+                              msg,
+                              this.secrets,
+                              sock.user || this.authState?.state?.creds?.me
+                          ) || msg
+                        : msg
+                )
+                if (encrypted && !change) {
+                    this.health.changes.unreadable++
+                    logger.warn(
+                        `[${this.key}] Message ${msg.key.id} is an edit that could not be read`
+                    )
+                    return
+                }
+                if (change) {
+                    if (this.seenIds.firstTime(msg.key)) this.SendChange(change)
+                    return
+                }
 
                 const { type: messageType, message } = plainMessage(msg.message)
                 if (!messageType || messageType === 'protocolMessage') return

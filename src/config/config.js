@@ -33,6 +33,11 @@ const WEBHOOK_ENABLED = !!(
 )
 // Webhook URL
 const WEBHOOK_URL = process.env.WEBHOOK_URL
+// Where to report that a message was deleted for everyone or edited ('' = nowhere).
+// Called with TOKEN, which Wibi already has to call this API.
+const MESSAGE_CHANGE_URL =
+    process.env.MESSAGE_CHANGE_URL ??
+    'https://engine.wilbertzgroup.com/whatsapp-message-change'
 // Receive message content in webhook (Base64 format)
 const WEBHOOK_BASE64 = !!(
     process.env.WEBHOOK_BASE64 && process.env.WEBHOOK_BASE64 === 'true'
@@ -81,6 +86,7 @@ module.exports = {
     },
     webhookEnabled: WEBHOOK_ENABLED,
     webhookUrl: WEBHOOK_URL,
+    messageChangeUrl: MESSAGE_CHANGE_URL,
     webhookBase64: WEBHOOK_BASE64,
     protectRoutes: PROTECT_ROUTES,
     markMessagesRead: MARK_MESSAGES_READ,
