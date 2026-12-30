@@ -2,6 +2,7 @@
 process.env.LOG_LEVEL = process.env.LOG_LEVEL || 'silent'
 
 const assert = require('assert')
+const { createCipheriv, hkdfSync, randomBytes } = require('crypto')
 const { EventEmitter } = require('events')
 const http = require('http')
 const { proto } = require('baileys')
@@ -29,6 +30,48 @@ const edited = (editedMessage, ...args) =>
         { editedMessage, timestampMs: 1798648000500 },
         ...args
     )
+
+const secret = randomBytes(32)
+const LID = '44@lid'
+const typed = (over = {}, message = { conversation: 'old' }) => ({
+    key: {
+        remoteJid: LID,
+        remoteJidAlt: '1@s.whatsapp.net',
+        fromMe: false,
+        id: 'FIRST1',
+        ...over,
+    },
+    messageTimestamp: Math.floor(Date.now() / 1000),
+    message: { ...message, messageContextInfo: { messageSecret: secret } },
+})
+const encrypted = (writer, over = {}) => {
+    const info = `FIRST1${writer}${writer}Message Edit`
+    const key = Buffer.from(
+        hkdfSync('sha256', secret, Buffer.alloc(32), info, 32)
+    )
+    const encIv = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', key, encIv)
+    const plain = proto.Message.encode(
+        edited({ conversation: 'new' }).message
+    ).finish()
+    const encPayload = Buffer.concat([
+        cipher.update(plain),
+        cipher.final(),
+        cipher.getAuthTag(),
+    ])
+    return {
+        ...typed({ id: 'CHANGE1', ...over }),
+        message: {
+            secretEncryptedMessage: {
+                targetMessageKey: { id: 'FIRST1' },
+                encPayload,
+                encIv,
+                secretEncType: 2,
+            },
+            messageContextInfo: { messageSecret: randomBytes(32) },
+        },
+    }
+}
 
 describe('messageChange', () => {
     it('reads a delete for everyone', () => {
@@ -151,6 +194,51 @@ describe('deleted and edited messages', () => {
         assert.strictEqual(posts.length, 1)
         assert.strictEqual(inst.health.changes.failed, 1)
         assert.strictEqual(inst.health.changes.last_failed_reason, '401')
+    })
+
+    it('encrypted: are read with the secret of the first message', async () => {
+        for (const writer of [LID, '1@s.whatsapp.net']) {
+            posts = []
+            await receive(typed())
+            await receive(encrypted(writer, { id: `CHANGE${writer[0]}` }))
+            assert.strictEqual(posts.length, 1)
+            assert.strictEqual(posts[0].body.text, 'new')
+            assert.strictEqual(posts[0].body.messageId, 'FIRST1')
+            assert.strictEqual(posts[0].body.kind, 'edited')
+        }
+    })
+
+    it('encrypted: also what this API sent, edited on the phone', async () => {
+        inst.instance.sock.user = {
+            id: '9:52@s.whatsapp.net',
+            lid: '99:52@lid',
+        }
+        await receive(typed({ fromMe: true, id: 'FIRST1' }), 'append')
+        await receive(encrypted('99@lid', { fromMe: true }))
+        assert.strictEqual(posts[0].body.text, 'new')
+        assert.strictEqual(posts[0].body.key.fromMe, true)
+    })
+
+    it('encrypted: are counted when they cannot be read', async () => {
+        await receive(encrypted(LID))
+        await receive(typed())
+        await receive(encrypted('7@lid', { id: 'CHANGE2' }))
+        assert.strictEqual(posts.length, 0)
+        assert.strictEqual(inst.health.changes.unreadable, 2)
+        assert.strictEqual(inst.webhooks.length, 1)
+    })
+
+    it('the secret beside a message from our phone is kept', () => {
+        const wire = proto.Message.encode({
+            deviceSentMessage: { message: { conversation: 'old' } },
+            messageContextInfo: { messageSecret: secret },
+        }).finish()
+        const inner = proto.Message.decode(wire).deviceSentMessage.message
+        assert.deepStrictEqual(
+            Buffer.from(inner.messageContextInfo.messageSecret),
+            secret
+        )
+        assert.strictEqual(inner.conversation, 'old')
     })
 
     it('do not stop normal messages', async () => {

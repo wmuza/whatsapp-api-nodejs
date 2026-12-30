@@ -117,7 +117,13 @@ function newHealth() {
         // message types the webhook does not save (stickers, polls), with counts
         not_saved: {},
         // messages deleted for everyone or edited, passed on to Wibi
-        changes: { deleted: 0, edited: 0, failed: 0, last_failed_reason: null },
+        changes: {
+            deleted: 0,
+            edited: 0,
+            unreadable: 0,
+            failed: 0,
+            last_failed_reason: null,
+        },
     }
 }
 
