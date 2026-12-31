@@ -25,6 +25,7 @@ const {
     readEncryptedEdit,
 } = require('../helper/encryptedEdit')
 const { messageChange } = require('../helper/messageChange')
+const { webhookEvent } = require('../helper/inboundProof')
 const useMongooseAuthState = require('../helper/mongooseAuthState')
 const { CHECK_EVERY_MS, ConnectionWatch } = require('../helper/connectionWatch')
 const {
@@ -106,13 +107,12 @@ class WhatsAppInstance {
     }
 
     async deliverWebhook(type, body, key) {
+        // A retry carries the original timestamp, signed content and proof.
+        let event
         for (let attempt = 0; ; attempt++) {
             try {
-                await this.axiosInstance.post('', {
-                    type,
-                    body,
-                    instanceKey: key,
-                })
+                event ??= webhookEvent(type, body, key, config.token)
+                await this.axiosInstance.post('', event)
                 this.health.delivered++
                 this.health.last_delivered_at = new Date().toISOString()
                 return true
